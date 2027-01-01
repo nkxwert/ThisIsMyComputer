@@ -1,0 +1,9 @@
+*.exe
+*.pdb
+*.log
+*.csv
+qa*.png
+qa-error.txt
+qa-data/
+integration/
+.vs/

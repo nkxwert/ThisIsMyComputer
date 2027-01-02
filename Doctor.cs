@@ -43,33 +43,56 @@ partial class Doctor {
   try{Directory.CreateDirectory(folder);}catch{notice.Text="기록 폴더를 만들 수 없습니다. 저장 권한을 확인하세요.";}
   Profile();timer.Tick+=(s,e)=>Tick();timer.Start();Tick();
  }
- bool profiling;
+ bool profiling,pendingResult;
  async void Profile(){
   if(profiling)return;profiling=true;
   try{await Task.Run(()=>sensors.Profile());}catch{sensors.system="시스템 정보 조회 중 일부 오류";}finally{profiling=false;}
  }
- void Finish(){closed=true;timer.Stop();if(registered)UnregisterHotKey(hwnd,101);if(clip.Count>0)Flush();}
+ void Finish(){closed=true;timer.Stop();sensors.Dispose();if(registered)UnregisterHotKey(hwnd,101);if(clip.Count>0)Flush();WaitForWrites();}
  void Log(string s){events.Insert(0,DateTime.Now.ToString("HH:mm:ss")+"    "+s);if(events.Count>60)events.RemoveAt(60);}
  void Mark(string s){
   if(samples.Count==0){notice.Text="첫 표본을 기다려 주세요.";return;}
   var a=samples.Last();a.reason+=s+" ";Log(s);
   if(clip.Count==0){clip.AddRange(samples.Where(x=>x.at>=DateTime.Now.AddSeconds(-30)));stopClip=DateTime.Now.AddSeconds(30);}
   else if(s.Contains("표시"))stopClip=DateTime.Now.AddSeconds(30);
+  if(clip.Count>601){Flush();clip.AddRange(samples.Where(x=>x.at>=DateTime.Now.AddSeconds(-30)));}
   notice.Text=s+"  ·  "+stopClip.ToString("HH:mm:ss")+"까지 기록 중";
  }
  string FileName(string kind){return System.IO.Path.Combine(folder,kind+"_"+DateTime.Now.ToString("yyyyMMdd_HHmmss_fff"));}
- void Csv(string file,List<Sample> list){
-  File.WriteAllLines(file,new[]{Sample.Header}.Concat(list.Select(a=>a.Row())),Encoding.UTF8);
+ readonly List<Task> pendingWrites=new List<Task>();
+ void WaitForWrites(){Task.WaitAll(pendingWrites.ToArray());}
+ void StorePair(string path,string report,List<Sample> source,string kind){
+  var rows=source.Select(a=>a.Row()).ToArray();
+  pendingWrites.RemoveAll(t=>t.IsCompleted);
+  var task=Task.Run(()=>{
+   try{
+    File.WriteAllText(path+".txt",report,Encoding.UTF8);
+    File.WriteAllLines(path+".csv",new[]{Sample.Header}.Concat(rows),Encoding.UTF8);
+    return "";
+   }catch(Exception e){return e.GetType().Name;}
+  });
+  pendingWrites.Add(task);NotifyStored(task,kind);
+ }
+ async void NotifyStored(Task<string> task,string kind){
+  string error=await task.ConfigureAwait(false);
+  if(!Dispatcher.HasShutdownStarted)PostWrite(error,kind);
+ }
+ void PostWrite(string error,string kind){Dispatcher.BeginInvoke(new Action(()=>Written(error,kind)));}
+ void Written(string error,string kind){
+  if(closed)return;
+  if(error!=""){notice.Text=kind+" 저장 실패  ·  폴더 권한과 저장 공간을 확인하세요. "+error;Log(notice.Text);}
+  else{Log(kind+" 저장");if(!scanning&&clip.Count==0)notice.Text=kind+" 저장 완료  ·  기록 및 보고서에서 확인하세요.";}
+  if(page==7&&WindowState!=WindowState.Minimized){LoadFiles();if(basic)LoadHistory();}
  }
  void Flush(){
-  try{var path=FileName("멈춤");Csv(path+".csv",clip);
-   File.WriteAllText(path+".txt",string.Join(Environment.NewLine,new[]{"이게내컴퓨터다  ·  멈춤 전후 기록",clip.First().at+" ~ "+clip.Last().at,string.Join("\n",clip.Where(x=>x.reason!="").Select(x=>x.at.ToString("HH:mm:ss")+"  "+x.reason)), "공유기",Diagnosis.Stats(clip.Select(x=>x.gw)),"Cloudflare",Diagnosis.Stats(clip.Select(x=>x.web)),"Google",Diagnosis.Stats(clip.Select(x=>x.alt)),host+" TCP",Diagnosis.Stats(clip.Select(x=>x.mc)),string.Join("\n",Diagnosis.Findings(clip,sensors.space))}),Encoding.UTF8);notice.Text="멈춤 기록 저장 완료  ·  기록 및 보고서에서 확인하세요.";Log("멈춤 CSV 저장");clip.Clear();}
+  try{var path=FileName("멈춤");
+   StorePair(path,string.Join(Environment.NewLine,new[]{"이게내컴퓨터다  ·  멈춤 전후 기록",clip.First().at+" ~ "+clip.Last().at,string.Join("\n",clip.Where(x=>x.reason!="").Select(x=>x.at.ToString("HH:mm:ss")+"  "+x.reason)), "공유기",Diagnosis.Stats(clip.Select(x=>x.gw)),"Cloudflare",Diagnosis.Stats(clip.Select(x=>x.web)),"Google",Diagnosis.Stats(clip.Select(x=>x.alt)),host+" TCP",Diagnosis.Stats(clip.Select(x=>x.mc)),string.Join("\n",Diagnosis.Findings(clip,sensors.space))}),clip,"멈춤 기록");clip.Clear();}
   catch{notice.Text="기록 저장 실패  ·  폴더 권한과 디스크 공간을 확인하세요.";clip.Clear();}
  }
  void Reset(){
   if(scanning){notice.Text="검사가 끝난 후 다시 시도하세요.";return;}
   if(clip.Count>0)Flush();
-  if(samples.Count>0&&!Save())return;samples.Clear();lastAuto=DateTime.MinValue;gen++;previousLink="";notice.Text="새 측정 시작  ·  이전 구간은 파일로 저장했습니다.";
+  if(samples.Count>0&&!Save())return;samples.Clear();netVersion++;if(page==0){foreach(var g in graphs)g.InvalidateVisual();}lastAuto=DateTime.MinValue;gen++;previousLink="";notice.Text="새 측정 시작  ·  이전 구간은 파일로 저장했습니다.";
  }
  string Summary(){
   var a=samples.LastOrDefault(x=>x.web!=-1);
@@ -85,19 +108,18 @@ partial class Doctor {
   try{
    var a=samples.Last();string path=FileName("종합");
    var report=new[]{"이게내컴퓨터다   "+samples.First().at+" ~ "+a.at,a.link,sensors.wdetail,host+":"+port,response,"공유기\n"+Stats(0),"Cloudflare\n"+Stats(1),"Google\n"+Stats(2),"TCP\n"+Stats(3),string.Format("RAM 사용 가능 총량 {0:F1} GB, 측정 종료 시 여유 {1:F1} GB",a.total,a.free),"관찰 및 조치\n"+string.Join("\n",Diagnosis.Findings(samples,sensors.space)),sensors.hardware,sensors.system,"프로세스\n"+top,"CSV  -1 미측정 / 통신 -2 무응답 / -3 실패. CPU 등은 %, 지연은 ms. FPS는 미측정."};
-   File.WriteAllText(path+".txt",string.Join("\n\n",report).Replace("\n","\r\n"),Encoding.UTF8);Csv(path+".csv",samples);
-   notice.Text="보고서와 CSV를 저장했습니다.  ·  기록 및 보고서에서 폴더를 열 수 있어요.";Log("종합 보고서 저장");return true;
+   StorePair(path,string.Join("\n\n",report).Replace("\n","\r\n"),samples,"종합 보고서");return true;
   }catch{notice.Text="보고서 저장 실패  ·  폴더 권한과 저장 공간을 확인하세요.";return false;}
  }
  void Switch(bool state){
-  online=state;gen++;toggle.Content=state?"통신 중지":"통신 시작";
-  if(!state){scanning=false;notice.Text="새 통신 검사를 중지했습니다. 기존 결과는 기록에 남습니다.";}
+  online=state;gen++;netVersion++;toggle.Content=state?"통신 중지":"통신 시작";
+  if(!state){scanning=false;scanStart=DateTime.MinValue;notice.Text="새 통신 검사를 중지했습니다. 기존 결과는 기록에 남습니다.";}
   else notice.Text="공유기 · 1.1.1.1 · 8.8.8.8 · "+host+" 측정 중";
  }
  void Scan(){
   if(scanning){notice.Text="종합 검사 진행 중  ·  "+scanEnd.ToString("HH:mm:ss")+" 종료 예정";return;}
   Reset();if(samples.Count!=0)return;
-  if(!online)Switch(true);Profile();scanning=true;scanEnd=DateTime.Now.AddSeconds(60);notice.Text="60초 종합 검사 시작  ·  검사 후에도 통신 측정을 계속합니다.";ShowPage(0);
+  if(!online)Switch(true);Profile();scanning=true;scanStart=DateTime.Now;scanEnd=scanStart.AddSeconds(60);notice.Text="60초 종합 검사 시작  ·  검사 후에도 통신 측정을 계속합니다.";ShowPage(0);
  }
  bool ApplyHost(){
   var parts=input.Text.Trim().Split(':');int n=25565;
@@ -119,7 +141,7 @@ partial class Doctor {
  async void Extras(){
   if(!wireless&&step%10==0)Radio();
   if(counting||step%3!=0)return;counting=true;
-  try{await Task.Run(()=>sensors.Counters());}catch{}finally{counting=false;}
+  try{await Task.Run(()=>sensors.Counters());}catch{sensors.gpu=sensors.disk=sensors.pages=sensors.delay=-1;}finally{counting=false;}
  }
  async void Tick(){
   if(working)return;working=true;
@@ -131,15 +153,15 @@ partial class Doctor {
    previous=time;if(processes){top=a.top;game=a.game;procTime=time;}else{a.game=game;if(samples.Count>0)a.java=samples.Last().java;}
    if(previousLink!=""&&previousLink!=a.link&&samples.Count>0&&!scanning&&clip.Count==0){Reset();Log("어댑터 변경");}
    previousLink=a.link;
-   samples.Add(a);samples.RemoveAll(x=>x.at<a.at.AddMinutes(-10));if(clip.Count>0&&DateTime.Now<=stopClip)clip.Add(a);
+   samples.Add(a);while(samples.Count>601||a.at-samples[0].at>TimeSpan.FromMinutes(10))samples.RemoveAt(0);if(clip.Count>0&&DateTime.Now<=stopClip)clip.Add(a);
    if(online&&!pinging)Measure(a,step%5==0||samples.Count==1);
    step++;
    string cause=sensors.hung?"게임 창 응답 없음":a.gap>=3?"수집 지연":a.ram>=95&&!samples.Take(samples.Count-1).Skip(Math.Max(0,samples.Count-31)).Any(x=>x.ram>=95)?"RAM 95% 이상":a.disk>=98&&a.pages>=100?"디스크 및 페이징 부하":"";
    if(cause!=""&&samples.Count>=4)Auto(cause);
    if(clip.Count>0&&DateTime.Now>=stopClip)Flush();
-   if(scanning&&DateTime.Now>=scanEnd){scanning=false;Save();ShowPage(6);}
+   if(scanning&&DateTime.Now>=scanEnd){scanning=false;CompleteScan();Save();if(WindowState==WindowState.Minimized)pendingResult=true;else ShowPage(6);return;}
    RefreshUI();
-  }catch(Exception ex){notice.Text="측정 일부 실패  ·  "+ex.GetType().Name;}finally{working=false;}
+  }catch(Exception ex){notice.Text="측정 일부 실패  ·  장치 권한을 확인하고 다시 검사하세요.  ·  "+ex.GetType().Name;}finally{working=false;}
  }
  void Auto(string s){if((DateTime.Now-lastAuto).TotalSeconds>=65){lastAuto=DateTime.Now;Mark(s);}}
  async void Measure(Sample a,bool tcp){
@@ -147,39 +169,13 @@ partial class Doctor {
   try{
    var v=await Task.WhenAll(Sensors.PingMs(address),Sensors.PingMs("1.1.1.1"),Sensors.PingMs("8.8.8.8"),tcp?Sensors.Tcp(host,port):Task.FromResult(-1));
    if(version!=gen||closed)return;
-   a.gw=v[0];a.web=v[1];a.alt=v[2];a.mc=v[3];
+   a.gw=v[0];a.web=v[1];a.alt=v[2];a.mc=v[3];netVersion++;
    var recent=samples.TakeWhile(x=>x!=a).Concat(new[]{a}).Skip(Math.Max(0,samples.Count-40)).ToList();
    if(Diagnosis.Spike(recent.Select(x=>x.gw),25)||Diagnosis.Spike(recent.Select(x=>x.web),65)||Diagnosis.Spike(recent.Select(x=>x.alt),65)||tcp&&Diagnosis.Spike(recent.Select(x=>x.mc),100))Auto("응답 시간 급등");
-   if(page==0&&samples.Count>0)Set("network",Summary()+"\n"+Link(samples.Last()));
+   if(WindowState!=WindowState.Minimized&&samples.Count>0){if(basic){if(page==1)Plot();}else if(page==0){Set("network",Summary());Plot();}else if(page==1)NetStats();}
   }finally{pinging=false;}
  }
  string Link(Sample a){return (a.link==""?"어댑터 미감지":a.link)+"  "+a.wifi+(a.down<0?"":string.Format("    ↓ {0:F2}   ↑ {1:F2} Mbps",a.down,a.up));}
- static string Pct(double v){return v<0?"—":v.ToString("F0")+"%";}
- void RefreshUI(){
-  live.Text=scanning?"●  검사 "+Math.Max(0,(int)(scanEnd-DateTime.Now).TotalSeconds)+"초 남음":online?"●  PC + 통신 측정":"●  PC 측정 중";
-  if(samples.Count==0)return;var a=samples.Last();
-  var issues=Diagnosis.Findings(samples,sensors.space);
-  if(page==0){
-   Set("CPU",Pct(a.cpu));Set("RAM",Pct(a.ram));Set("GPU",Pct(a.gpu));Set("디스크",Pct(a.disk));
-   Set("CPUsub",Environment.ProcessorCount+" 논리 코어");Set("RAMsub",a.ram<0?"조회 불가":a.free.ToString("F1")+" GB 여유");Set("GPUsub",a.gpu<0?"조회 불가":"최대 엔진 부하");Set("디스크sub",a.disk<0?"조회 불가":a.delay<0?"활성 시간":a.delay+" ms / 전송");
-   Set("network",Summary()+"\n"+Link(a));Set("first",issues.First());Plot();
-  }else if(page==1){
-   Set("wifi",Link(a)+"\n"+sensors.wdetail);
-   int j=0;foreach(string key in new[]{"공유기","Cloudflare  ·  1.1.1.1","Google  ·  8.8.8.8","게임 서버  ·  TCP"})Set(key,Stats(j++));
-  }else if(page==2){
-   Set("server",host+":"+port+"   ·   "+response+"\n"+Stats(3));
-   Set("game",game==""?"대상 프로세스 미감지":game);
-   Set("capture",(registered?"Ctrl + Alt + F8":"상단 ‘멈춤 기록’ 사용 (단축키 미등록)")+"   ·   "+(clip.Count==0?"대기 중":stopClip.ToString("HH:mm:ss")+"까지 수집"));
-  }else if(page==3){
-   Set("hw",sensors.hardware);Set("memory",string.Format("RAM {0:F1} GB 중 {1:F1} GB 여유   ·   초당 페이지 읽기 {2}\nCPU {3}    GPU {4}    디스크 {5}",a.total,a.free,a.pages<0?"—":a.pages.ToString(),Pct(a.cpu),Pct(a.gpu),Pct(a.disk)));
-  }else if(page==4)Set("top",top);
-  else if(page==5)Set("os",sensors.system);
-  else if(page==6){Set("solutions",string.Join("\n\n",issues));Set("scope",samples.Count+"개 표본    "+samples.First().at.ToString("HH:mm:ss")+" – "+a.at.ToString("HH:mm:ss")+"\n통신 시도 "+samples.Count(x=>x.web!=-1)+"회   ·   GPU "+Pct(a.gpu)+"   ·   디스크 "+Pct(a.disk)+"   ·   — 표시는 미측정");}
-  else{
-   Set("history",events.Count>0?string.Join("\n",events.Take(6)):"아직 기록이 없습니다.");
-   try{Set("files",folder+"\n"+string.Join("\n",new DirectoryInfo(folder).GetFiles().OrderByDescending(x=>x.LastWriteTime).Take(6).Select(x=>x.Name)));}catch{Set("files","저장 경로 조회 실패");}
-  }
- }
 }
 static class LastSample{
  public static int LastOrDefaultWithMissing(this IEnumerable<int> a){return a.Where(x=>x!=-1).DefaultIfEmpty(-1).Last();}
